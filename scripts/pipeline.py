@@ -11,8 +11,9 @@ and gates them with real checks (ruff, behave, pytest, mutmut on a real Postgres
 
 main() runs three loops, top to bottom:
 
-    1-2. write_tests, then run_scenario_tests until every scenario fails with
-         NotImplementedError; commit the tests + stubs.
+    1-2. run_scenario_tests; if any scenario is missing/wrong, write_tests (or
+         fix_wrong_tests) until every scenario fails with NotImplementedError;
+         commit the tests + stubs. Checking first makes a re-run resumable.
     3.   code_feature, then run_tests until behave + pytest pass; commit the code.
     4-5. run_lint + run_tests, then check_survived_mutants; let the mutant agent
          strengthen weak tests, or stop and ask you.
@@ -144,6 +145,13 @@ def feature_files_in_commit(commit: str) -> list[str]:
     return sorted({n for n in names.splitlines() if n.endswith(".feature")})
 
 
+def feature_files_in_last_feature_commit() -> list[str]:
+    """.feature files from the most recent commit that touched any. Used to resume
+    when HEAD is now a pipeline commit (test/code) on top of the trigger."""
+    sha = git(["log", "-1", "--format=%H", "--", "*.feature"]).strip()
+    return feature_files_in_commit(sha) if sha else []
+
+
 # --------------------------------------------------------------------------- #
 # Signature safety (the code agent must not change a test-facing signature)
 # --------------------------------------------------------------------------- #
@@ -256,35 +264,43 @@ def commit(message: str, baseline_scenarios: str, paths: list[str]) -> str:
 # --------------------------------------------------------------------------- #
 
 def claude(prompt: str) -> str:
-    """Run a fresh headless Claude Code agent and return its result text."""
-    cmd = ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"]
-    log(f"$ claude -p [{len(prompt)} chars]")
-    proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
-    raw = proc.stdout.strip()
-    if not raw:
-        for line in (proc.stderr or "").rstrip().splitlines():
-            print(f"    {line}", flush=True)
-        raise PipelineStop("The Claude agent produced no output.")
-    data = _last_json(raw)
-    if data is None:
-        raise PipelineStop("Could not parse the Claude agent JSON output.")
-    if data.get("is_error"):
-        log(f"Claude reported an error: {str(data.get('result'))[:500]}")
+    """Run a fresh headless Claude Code agent, streaming its progress to the log so a
+    long run is visible instead of silent. Return its final result text."""
+    cmd = ["claude", "-p", prompt, "--output-format", "stream-json",
+           "--verbose", "--dangerously-skip-permissions"]
+    log(f"$ claude -p [{len(prompt)} chars] (streaming)")
+    proc = subprocess.Popen(
+        cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    )
+    session_id, result_text, is_error = None, "", False
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        if kind == "assistant":
+            for block in event.get("message", {}).get("content", []):
+                if block.get("type") == "text" and block.get("text", "").strip():
+                    print(f"    . {block['text'].strip()[:200]}", flush=True)
+                elif block.get("type") == "tool_use":
+                    print(f"    . tool: {block.get('name')}", flush=True)
+        elif kind == "result":
+            session_id = event.get("session_id")
+            is_error = bool(event.get("is_error"))
+            result_text = event.get("result") or ""
+    proc.wait()
+    if session_id is None and proc.returncode != 0:
+        raise PipelineStop(f"The Claude agent exited with code {proc.returncode}.")
+    if is_error:
+        log(f"Claude reported an error: {result_text[:500]}")
     else:
-        log(f"Claude done (session {data.get('session_id')}).")
-    return data.get("result", "")
-
-
-def _last_json(raw: str) -> dict | None:
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        for line in reversed(raw.splitlines()):
-            try:
-                return json.loads(line)
-            except json.JSONDecodeError:
-                continue
-    return None
+        log(f"Claude done (session {session_id}).")
+    return result_text
 
 
 # --------------------------------------------------------------------------- #
@@ -303,7 +319,15 @@ Project rules you MUST follow (from CLAUDE.md):
 - Taking from the pool and lowering a user's quota must be ONE atomic database operation.
 """
 
+AUTONOMY = """\
+You run headless (claude -p): no human can answer you. Do NOT write a plan, do NOT
+ask questions, and do NOT wait for approval. Make every file edit yourself now and
+keep working until the task is fully done - when you stop, the work is already on
+disk. Run the checks yourself and confirm they say what is required before you stop.
+"""
+
 PROMPT_WRITE_TESTS = """\
+{autonomy}
 You are the TEST agent in an automated pipeline. Work only in this repository.
 
 {rules}
@@ -311,43 +335,58 @@ You are the TEST agent in an automated pipeline. Work only in this repository.
 These .feature files were just added or changed:
 {features}
 
-Your job:
-1. Write behave step definitions in features/steps/ for the new or changed scenarios.
-   Steps drive the app through the FastAPI TestClient (the HTTP API).
-2. For any behaviour the steps need that does not exist, add the FastAPI route and
+Do ALL of this, as files on disk:
+
+1. THE MAIN DELIVERABLE: in features/steps/ write a behave step definition for EVERY
+   Given/When/Then step in those scenarios. Use @given/@when/@then whose text matches
+   the scenario wording (behave placeholders like "{{amount}}" are fine). If even one
+   step has no matching definition, behave marks the scenario "undefined" and the run
+   fails. Create or replace .py files in features/steps/ (features/steps/steps.py is
+   only a placeholder).
+2. Steps drive the app through the FastAPI TestClient (the HTTP API). A `Given` step
+   may seed the database directly only when there is no API for it.
+3. For any behaviour the steps call that does not exist yet, add the FastAPI route and
    wire it to a NEW internal function whose body is EXACTLY:
 
        raise NotImplementedError
 
-   No logic, no return value: only the signature and that one line. The route just
-   forwards the function's result.
-3. Do NOT edit any .feature file. Do NOT write business logic.
+   No logic, no return value: only the signature and that one line.
+4. Do NOT edit any .feature file. Do NOT write business logic.
 
-Goal: every scenario must FAIL by reaching a NotImplementedError stub through the API.
-A scenario that passes, or fails with any other error (NameError, ImportError,
-TypeError, a missing step...), is wrong.
+Before you stop, run `pipenv run behave` yourself. Every scenario must FAIL by reaching
+a NotImplementedError stub through the API - not "undefined", not passing, not any
+other error (NameError, ImportError, TypeError...).
 """
 
 PROMPT_FIX_TESTS = """\
-You are the TEST agent again, same repository. Some tests you wrote are wrong.
+{autonomy}
+You are the TEST agent again, same repository. Some tests are wrong.
 
 A correct test FAILS by reaching a `raise NotImplementedError` stub through the
 FastAPI TestClient. Fix these:
 
 {wrong}
 
-Still: do NOT edit any .feature file, do NOT add business logic, keep stub bodies
-exactly `raise NotImplementedError`.
+Notes:
+- "undefined (missing) step" means no @given/@when/@then text matches that scenario
+  step. Add the missing step definition in features/steps/.
+- Do NOT edit any .feature file, do NOT add business logic, keep stub bodies exactly
+  `raise NotImplementedError`.
+
+Before you stop, run `pipenv run behave` and confirm every listed scenario now fails
+with NotImplementedError.
 """
 
 PROMPT_CODE_FEATURE = """\
+{autonomy}
 You are the CODE agent. Another agent already wrote the tests and stub functions.
 Work only in this repository.
 
 {rules}
 
 Your job: replace every `raise NotImplementedError` with a real body so that BOTH
-`pipenv run behave` and `pipenv run pytest` pass against the real PostgreSQL.
+`pipenv run behave` and `pipenv run pytest` pass against the real PostgreSQL. Create
+new modules under src/ as needed.
 
 Hard limits:
 - Do NOT change anything under features/ (neither .feature scenarios nor step files).
@@ -355,10 +394,11 @@ Hard limits:
 - Keep money/pool as Decimal/NUMERIC, use the controllable clock, and make
   "take from pool + lower quota" a single atomic DB operation.
 
-Run behave and pytest yourself until both are green.
+Run behave and pytest yourself until both are green before you stop.
 """
 
 PROMPT_REVIEW_MUTANTS = """\
+{autonomy}
 You are the MUTATION-TESTING agent. `mutmut` found mutants that survived: either a
 test is too weak, or a rule is in no scenario. Work only in this repository.
 
@@ -397,14 +437,16 @@ class Verdict:
 def write_tests(feature_files: list[str]) -> None:
     """TEST agent: write step definitions and NotImplementedError stubs."""
     log("Writing tests (test agent).")
-    claude(PROMPT_WRITE_TESTS.format(rules=RULES, features=bullets(feature_files)))
+    claude(PROMPT_WRITE_TESTS.format(
+        autonomy=AUTONOMY, rules=RULES, features=bullets(feature_files)
+    ))
 
 
 def fix_wrong_tests(wrong: list[Verdict]) -> None:
     """TEST agent again: fix the tests that did not reach a stub."""
     listing = "\n".join(f"  - {v.name}: {v.reason}" for v in wrong)
     log(f"Asking the test agent to fix {len(wrong)} wrong test(s).")
-    claude(PROMPT_FIX_TESTS.format(wrong=listing))
+    claude(PROMPT_FIX_TESTS.format(autonomy=AUTONOMY, wrong=listing))
 
 
 def run_scenario_tests(feature_files: list[str]) -> list[Verdict]:
@@ -456,7 +498,7 @@ def _classify_one(element: dict) -> Verdict:
 def code_feature() -> None:
     """CODE agent: fill the function bodies."""
     log("Coding the feature (code agent).")
-    claude(PROMPT_CODE_FEATURE.format(rules=RULES))
+    claude(PROMPT_CODE_FEATURE.format(autonomy=AUTONOMY, rules=RULES))
 
 
 def run_tests() -> bool:
@@ -501,7 +543,7 @@ def review_survived_mutants(living: list[tuple[str, str, str]]) -> dict:
     MUTANT_DECISION.unlink(missing_ok=True)
     listing = "\n".join(f"  - {f} :: {name} :: {status}" for name, status, f in living)
     log("Reviewing survived mutants (mutant agent).")
-    claude(PROMPT_REVIEW_MUTANTS.format(rules=RULES, mutants=listing))
+    claude(PROMPT_REVIEW_MUTANTS.format(autonomy=AUTONOMY, rules=RULES, mutants=listing))
     if MUTANT_DECISION.exists():
         try:
             return json.loads(MUTANT_DECISION.read_text())
@@ -600,14 +642,21 @@ def main() -> int:
     try:
         feature_files = feature_files_in_commit(baseline)
         if not feature_files:
-            log("No .feature files changed in this commit. Nothing to do.")
+            # HEAD is a pipeline commit (resume) or a manual re-run: fall back to the
+            # most recent feature-changing commit.
+            feature_files = feature_files_in_last_feature_commit()
+            if feature_files:
+                log("No feature change in HEAD; resuming the most recent feature work.")
+        if not feature_files:
+            log("No .feature files to work on. Nothing to do.")
             return 0
-        log("Changed feature files:\n  " + "\n  ".join(feature_files))
+        log("Feature files:\n  " + "\n  ".join(feature_files))
 
         ensure_postgres()
 
-        # 1-2. Write the tests, then check each scenario fails with NotImplementedError.
-        write_tests(feature_files)
+        # 1-2. Make sure the scenario tests exist and fail with NotImplementedError.
+        #      Checking first means a re-run does not redo the slow test agent when the
+        #      tests are already in place.
         tests_commit = ""
         for attempt in range(1, MAX_ATTEMPTS + 1):
             log(f"Checking the scenario tests (attempt {attempt}/{MAX_ATTEMPTS}).")
@@ -621,7 +670,7 @@ def main() -> int:
                 log("Every scenario fails with NotImplementedError. Committing tests + stubs.")
                 tests_commit = commit(
                     "test: add step definitions and NotImplementedError stubs",
-                    baseline, ["features/steps", "src", "tests"],
+                    baseline, ["features", "src", "tests"],
                 )
                 break
             if attempt == MAX_ATTEMPTS:
@@ -630,7 +679,11 @@ def main() -> int:
                     "These tests are still wrong after 3 attempts:\n\n"
                     + bullets([f"**{v.name}** - {v.reason}" for v in wrong]),
                 )
-            fix_wrong_tests(wrong)
+            # First attempt with missing/wrong tests: write them. Later attempts: fix.
+            if attempt == 1:
+                write_tests(feature_files)
+            else:
+                fix_wrong_tests(wrong)
 
         # 3. Write the code, then run the tests, until behave + pytest pass.
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -689,7 +742,7 @@ def main() -> int:
                     + bullets([f"`{f}` :: `{name}` :: {status}" for name, status, f in living]),
                 )
             commit("test: strengthen tests to kill surviving mutants",
-                   baseline, ["features/steps", "tests"])
+                   baseline, ["features", "tests"])
 
         final_report(summary, feature_files, baseline)
         log("Pipeline finished successfully.")

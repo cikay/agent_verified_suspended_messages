@@ -8,4 +8,3 @@
 - Store money and pool values as NUMERIC / Decimal. Never use float.
 - Do not read the current time directly. Use a clock that tests can control.
 - Taking from the pool and lowering a user's quota must happen in one atomic database operation.
-- Before writing code, write a short plan: which files change and where new code goes. Wait for my approval.
