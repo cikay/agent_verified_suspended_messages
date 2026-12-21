@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Post-commit trigger for the local agent pipeline.
+# Starts scripts/pipeline.py in the background ONLY when the commit that was just
+# made changed a features/*.feature file. The terminal is never blocked: all output
+# goes to .pipeline/run.log.
+set -euo pipefail
+
+# Never let the pipeline's own commits re-trigger the pipeline.
+if [ "${PIPELINE_RUNNING:-}" = "1" ]; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# Did this commit touch a scenario file?
+CHANGED="$(git diff-tree --root --no-commit-id --name-only -r HEAD | grep -E '^features/.*\.feature$' || true)"
+if [ -z "$CHANGED" ]; then
+  exit 0
+fi
+
+mkdir -p .pipeline
+echo "----- pipeline triggered $(date -u +%Y-%m-%dT%H:%M:%SZ) for commit $(git rev-parse --short HEAD) -----" >> .pipeline/run.log
+
+# Detached background run; redirect all output to the log so the terminal is free.
+# The pipeline sets PIPELINE_RUNNING itself; its own commits inherit it and hit the
+# guard at the top of this hook, so they never re-trigger the pipeline.
+nohup python3 scripts/pipeline.py >> .pipeline/run.log 2>&1 &
+
+echo "pipeline: started in the background (features changed). Watch .pipeline/run.log"
+exit 0

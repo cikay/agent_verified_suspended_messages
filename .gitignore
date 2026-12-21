@@ -6,6 +6,7 @@ __pycache__/
 .ruff_cache/
 .mutmut-cache
 mutmut-results/
+mutants/
 .coverage
 htmlcov/
 
@@ -20,3 +21,7 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Agent pipeline output
+.pipeline/*
+!.pipeline/.gitkeep
