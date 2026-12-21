@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mutmut-cache
+mutmut-results/
+.coverage
+htmlcov/
+
+# Virtualenvs
+.venv/
+venv/
+
+# Environment
+.env
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
