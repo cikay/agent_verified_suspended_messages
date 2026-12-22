@@ -14,6 +14,11 @@ fi
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
+# A rebase makes old commits again. That is not new feature work.
+if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+  exit 0
+fi
+
 # Did this commit add to a scenario file? (numstat columns: added, removed, path.)
 # This only decides whether to start. behave then finds which scenarios need work.
 CHANGED="$(git diff-tree --root --no-commit-id -r -M --numstat --diff-filter=AM HEAD \
