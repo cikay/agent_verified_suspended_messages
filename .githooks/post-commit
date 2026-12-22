@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Post-commit trigger for the local agent pipeline.
-# Starts scripts/pipeline.py in the background ONLY when the commit that was just
-# made changed a features/*.feature file. The terminal is never blocked: all output
-# goes to .pipeline/run.log.
+# Runs agent_pipeline/pipeline.py ONLY when the commit that was just made added a
+# features/*.feature file, or added lines to one. It runs in the foreground:
+# `git commit` returns when the pipeline ends, and you see the live log. A copy is
+# saved in .pipeline/run.log.
 set -euo pipefail
 
 # Never let the pipeline's own commits re-trigger the pipeline.
@@ -13,19 +14,21 @@ fi
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
-# Did this commit touch a scenario file?
-CHANGED="$(git diff-tree --root --no-commit-id --name-only -r HEAD | grep -E '^features/.*\.feature$' || true)"
+# Did this commit add to a scenario file? (numstat columns: added, removed, path.)
+# This only decides whether to start. behave then finds which scenarios need work.
+CHANGED="$(git diff-tree --root --no-commit-id -r -M --numstat --diff-filter=AM HEAD \
+  | awk -F'\t' '$1 != "0" && $3 ~ /^features\/.*\.feature$/ { print $3 }')"
 if [ -z "$CHANGED" ]; then
   exit 0
 fi
 
 mkdir -p .pipeline
-echo "----- pipeline triggered $(date -u +%Y-%m-%dT%H:%M:%SZ) for commit $(git rev-parse --short HEAD) -----" >> .pipeline/run.log
+echo "----- pipeline triggered $(date -u +%Y-%m-%dT%H:%M:%SZ) for commit $(git rev-parse --short HEAD) -----" | tee -a .pipeline/run.log
+echo "Your commit is already saved. Ctrl+C stops only the pipeline."
 
-# Detached background run; redirect all output to the log so the terminal is free.
+# tee shows the output and saves it. -i keeps tee alive on Ctrl+C, so the last lines
+# are not lost. A stopped pipeline is not a hook error: it has already explained why.
 # The pipeline sets PIPELINE_RUNNING itself; its own commits inherit it and hit the
 # guard at the top of this hook, so they never re-trigger the pipeline.
-nohup python3 scripts/pipeline.py >> .pipeline/run.log 2>&1 &
-
-echo "pipeline: started in the background (features changed). Watch .pipeline/run.log"
+python3 -m agent_pipeline.pipeline < /dev/null 2>&1 | tee -ia .pipeline/run.log || true
 exit 0

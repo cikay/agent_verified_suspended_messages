@@ -9,7 +9,11 @@ the JSON is a bare ``{"status": "error"}`` with no text.
 
 The pipeline classifies each scenario by looking for ``"NotImplementedError"`` in that
 message, so it needs the message for error / hook_error steps too, not just assertion
-failures. This subclass adds it back without changing anything else.
+failures. This subclass adds it back.
+
+The stock formatter also hides a missing step that comes after a failing step: behave
+marks it ``undefined`` but never sends a result for it. This subclass records it, so a
+half-written test is not taken for a finished one.
 """
 from __future__ import annotations
 
@@ -32,3 +36,12 @@ class JSONPlusFormatter(JSONFormatter):
             if self.split_text_into_lines and "\n" in message:
                 message = message.splitlines()
             result_element["error_message"] = message
+
+    def finish_current_scenario(self):
+        super().finish_current_scenario()
+        if not self.current_scenario:
+            return
+        elements = self.current_feature_element["steps"]
+        for element, step in zip(elements, self.current_scenario.all_steps, strict=False):
+            if "result" not in element and "undefined" in step.status.name:
+                element["result"] = {"status": "undefined", "duration": 0}

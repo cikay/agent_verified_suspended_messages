@@ -7,7 +7,7 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 git config core.hooksPath .githooks
-chmod +x .githooks/post-commit scripts/pipeline.py
+chmod +x .githooks/post-commit
 
 echo "Installed: core.hooksPath -> .githooks"
-echo "The pipeline now runs on any commit that changes features/*.feature."
+echo "The pipeline now runs on any commit that adds to a features/*.feature file."
