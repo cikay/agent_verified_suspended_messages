@@ -11,15 +11,19 @@ and gates them with real checks (ruff, behave, pytest, mutmut on a real Postgres
 
 main() runs three loops, top to bottom:
 
-    1-2. run_scenario_tests; if any scenario is missing/wrong, write_tests (or
-         fix_wrong_tests) until every scenario fails with NotImplementedError;
-         commit the tests + stubs. Checking first makes a re-run resumable.
-    3.   code_feature, then run_tests until behave + pytest pass; commit the code.
+    1-2. run_scenario_tests on the newly added/changed scenarios only; if any is
+         missing/wrong, write_tests (or fix_wrong_tests) until they fail with
+         NotImplementedError; commit the tests + stubs. Checking first makes a re-run
+         resumable, and running only new scenarios keeps already-implemented ones green.
+    3.   code_feature, then run_tests (the full suite) until behave + pytest pass;
+         commit the code.
     4-5. run_lint + run_tests, then check_survived_mutants; let the mutant agent
          strengthen weak tests, or stop and ask you.
 
 Hard rules enforced here, not merely asked of the agents:
   * No commit happens if a *.feature scenario file changed since the start.
+  * The test agent may only ADD step definitions and stubs; it may not rewrite or
+    delete business code that was already implemented.
   * The code agent may not change a function signature the tests call.
   * The pipeline never pushes and never opens a PR.
 
@@ -217,6 +221,59 @@ def changed_signatures_since(tests_commit: str) -> list[str]:
     return violations
 
 
+def _function_bodies(source: str) -> dict[str, str]:
+    """Map qualified function name -> normalized source of its body. A nested function
+    is not listed on its own: the enclosing function's body text already contains it,
+    so a change inside it still shows up as a change to the enclosing body."""
+    out: dict[str, str] = {}
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return out
+
+    stack: list[str] = []
+
+    def walk(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = ".".join([*stack, child.name])
+                out[qual] = "\n".join(ast.unparse(stmt) for stmt in child.body)
+                # Do not recurse into the body: its text already includes any nested def.
+            elif isinstance(child, ast.ClassDef):
+                stack.append(child.name)
+                walk(child)
+                stack.pop()
+            else:
+                walk(child)
+
+    walk(tree)
+    return out
+
+
+def existing_code_changed_since(baseline: str) -> list[str]:
+    """Functions under src/ that existed at `baseline` but whose body changed, or that
+    were removed. Brand-new functions are allowed. This enforces that the TEST agent
+    only ADDS new step definitions and new NotImplementedError stubs - it must never
+    rewrite or delete business code that was already implemented."""
+    violations: list[str] = []
+    tracked = git(["ls-tree", "-r", "--name-only", baseline, "--", "src"])
+    for path in tracked.splitlines():
+        if not path.endswith(".py"):
+            continue
+        old_src = _file_at(baseline, path)
+        if old_src is None:
+            continue
+        old = _function_bodies(old_src)
+        working = REPO / path
+        new = _function_bodies(working.read_text()) if working.exists() else {}
+        for name in old:
+            if name not in new:
+                violations.append(f"{path}: {name} was removed")
+            elif new[name] != old[name]:
+                violations.append(f"{path}: {name} body was modified")
+    return violations
+
+
 # --------------------------------------------------------------------------- #
 # Changed source files (so mutmut only judges what this run produced)
 # --------------------------------------------------------------------------- #
@@ -339,14 +396,17 @@ You are the TEST agent in an automated pipeline. Work only in this repository.
 These .feature files were just added or changed:
 {features}
 
+This feature may already be partly implemented. You are ADDING coverage for the new or
+changed scenarios only. You MUST NOT disturb code that already works.
+
 Do ALL of this, as files on disk:
 
 1. THE MAIN DELIVERABLE: in features/steps/ write a behave step definition for EVERY
    Given/When/Then step in those scenarios. Use @given/@when/@then whose text matches
    the scenario wording (behave placeholders like "{{amount}}" are fine). If even one
    step has no matching definition, behave marks the scenario "undefined" and the run
-   fails. Create or replace .py files in features/steps/ (features/steps/steps.py is
-   only a placeholder).
+   fails. Add missing step definitions in features/steps/ (features/steps/steps.py is
+   only a placeholder). Reuse the step definitions that already exist; do not rewrite them.
 2. Steps drive the app through the FastAPI TestClient (the HTTP API). A `Given` step
    may seed the database directly only when there is no API for it.
 3. For any behaviour the steps call that does not exist yet, add the FastAPI route and
@@ -355,11 +415,17 @@ Do ALL of this, as files on disk:
        raise NotImplementedError
 
    No logic, no return value: only the signature and that one line.
-4. Do NOT edit any .feature file. Do NOT write business logic.
+4. DO NOT TOUCH EXISTING CODE. Never modify or delete the body of a function under src/
+   that is already implemented, and never change an existing function's signature. You
+   may only ADD new functions (as stubs) and new routes. If a function already has a
+   real body, leave it exactly as it is - rewriting it to `raise NotImplementedError`
+   would destroy working code and the pipeline will stop and reject your work.
+5. Do NOT edit any .feature file. Do NOT write business logic.
 
-Before you stop, run `pipenv run behave` yourself. Every scenario must FAIL by reaching
-a NotImplementedError stub through the API - not "undefined", not passing, not any
-other error (NameError, ImportError, TypeError...).
+Before you stop, run `pipenv run behave` yourself. The new scenarios must FAIL by
+reaching a NotImplementedError stub through the API - not "undefined", not passing, not
+any other error (NameError, ImportError, TypeError...). Any scenario that already passed
+must still pass.
 """
 
 PROMPT_FIX_TESTS = """\
@@ -376,6 +442,9 @@ Notes:
   step. Add the missing step definition in features/steps/.
 - Do NOT edit any .feature file, do NOT add business logic, keep stub bodies exactly
   `raise NotImplementedError`.
+- DO NOT modify or delete any function under src/ that is already implemented, and do
+  not change existing step definitions. Only ADD what is missing. Rewriting working
+  code will be rejected by the pipeline.
 
 Before you stop, run `pipenv run behave` and confirm every listed scenario now fails
 with NotImplementedError.
@@ -453,16 +522,63 @@ def fix_wrong_tests(wrong: list[Verdict]) -> None:
     claude(PROMPT_FIX_TESTS.format(autonomy=AUTONOMY, wrong=listing))
 
 
+def _parse_scenarios(text: str) -> list[tuple[int, str]]:
+    """For each scenario in a feature file, return (1-based header line, normalized
+    block). A scenario runs from its 'Scenario'/'Scenario Outline' header to the next
+    header or EOF. Blank and comment lines are dropped and each line is stripped, so a
+    cosmetic edit does not read as a different scenario."""
+    starts = ("scenario:", "scenario outline:", "scenario template:")
+    lines = text.splitlines()
+    heads = [i for i, ln in enumerate(lines) if ln.strip().lower().startswith(starts)]
+    blocks: list[tuple[int, str]] = []
+    for idx, start in enumerate(heads):
+        end = heads[idx + 1] if idx + 1 < len(heads) else len(lines)
+        body = [
+            ln.strip() for ln in lines[start:end]
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        blocks.append((start + 1, "\n".join(body)))
+    return blocks
+
+
+def new_scenario_targets(feature_files: list[str]) -> list[str]:
+    """behave targets for the scenarios the latest feature commit actually added or
+    changed, as 'path:line'. Only these need to be red-first; scenarios already covered
+    by existing code should stay green and are not re-run here. Falls back to the whole
+    file when there is no earlier version to compare against, or nothing looks new."""
+    feature_commit = git(["log", "-1", "--format=%H", "--", "*.feature"]).strip()
+    base = f"{feature_commit}^" if feature_commit and has_parent(feature_commit) else None
+    targets: list[str] = []
+    for path in feature_files:
+        working = REPO / path
+        if not working.exists():
+            continue
+        old_src = _file_at(base, path) if base else None
+        if old_src is None:
+            targets.append(path)  # brand-new feature file: every scenario is new
+            continue
+        old_blocks = {block for _, block in _parse_scenarios(old_src)}
+        new_lines = [line for line, block in _parse_scenarios(working.read_text())
+                     if block not in old_blocks]
+        if new_lines:
+            targets.extend(f"{path}:{line}" for line in new_lines)
+        else:
+            targets.append(path)  # nothing detected as new: run the whole file to be safe
+    return targets or list(feature_files)
+
+
 def run_scenario_tests(feature_files: list[str]) -> list[Verdict]:
-    """Run behave over the changed scenarios and classify each one. A scenario is OK
-    only if it fails by reaching a NotImplementedError stub."""
+    """Run behave over the newly added/changed scenarios and classify each one. A
+    scenario is OK only if it fails by reaching a NotImplementedError stub."""
+    targets = new_scenario_targets(feature_files)
+    log("Running behave on the new scenarios: " + ", ".join(targets))
     # Use our own formatter: behave's stock JSON formatter records error_message only
     # for assertion failures, so a NotImplementedError (Status.error) would reach the
     # classifier with no message and be misread as a different error.
     run(
         [*PIPENV, "behave",
          "-f", "behave_json_plus:JSONPlusFormatter", "-o", str(BEHAVE_JSON),
-         "--no-summary", *feature_files],
+         "--no-summary", *targets],
         env={"PYTHONPATH": str(SCRIPTS_DIR)},
     )
     try:
@@ -679,7 +795,18 @@ def main() -> int:
                 raise PipelineStop("behave reported no scenarios; cannot verify the tests.")
             wrong = [v for v in verdicts if not v.ok]
             if not wrong:
-                log("Every scenario fails with NotImplementedError. Committing tests + stubs.")
+                # The test agent may only add new stubs; it must not rewrite or delete
+                # business code that was already implemented. Behave cannot see this
+                # (we only run the new scenarios), so enforce it here before committing.
+                gutted = existing_code_changed_since(baseline)
+                if gutted:
+                    raise stop(
+                        "STOPPED - the test agent changed existing code",
+                        "The test agent may only add new step definitions and new "
+                        "NotImplementedError stubs. It modified or removed code that was "
+                        "already implemented:\n\n" + bullets(gutted),
+                    )
+                log("New scenarios fail with NotImplementedError. Committing tests + stubs.")
                 tests_commit = commit(
                     "test: add step definitions and NotImplementedError stubs",
                     baseline, ["features", "src", "tests"],
