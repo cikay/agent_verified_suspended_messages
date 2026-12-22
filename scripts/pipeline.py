@@ -45,6 +45,7 @@ from pathlib import Path
 # --------------------------------------------------------------------------- #
 
 REPO = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO / "scripts"
 PIPELINE_DIR = REPO / ".pipeline"
 REPORT = PIPELINE_DIR / "report.md"
 LOCK = PIPELINE_DIR / "pipeline.lock"
@@ -71,10 +72,13 @@ def log(msg: str) -> None:
     print(f"[{stamp}] {msg}", flush=True)
 
 
-def run(cmd: list[str], *, check: bool = False) -> tuple[int, str]:
+def run(
+    cmd: list[str], *, check: bool = False, env: dict[str, str] | None = None
+) -> tuple[int, str]:
     """Run a command in the repo. Return (returncode, combined output) and log it."""
     log(f"$ {' '.join(cmd)}")
-    proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+    full_env = {**os.environ, **env} if env else None
+    proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, env=full_env)
     out = (proc.stdout or "") + (proc.stderr or "")
     for line in out.rstrip().splitlines():
         print(f"    {line}", flush=True)
@@ -452,7 +456,15 @@ def fix_wrong_tests(wrong: list[Verdict]) -> None:
 def run_scenario_tests(feature_files: list[str]) -> list[Verdict]:
     """Run behave over the changed scenarios and classify each one. A scenario is OK
     only if it fails by reaching a NotImplementedError stub."""
-    run([*PIPENV, "behave", "-f", "json", "-o", str(BEHAVE_JSON), "--no-summary", *feature_files])
+    # Use our own formatter: behave's stock JSON formatter records error_message only
+    # for assertion failures, so a NotImplementedError (Status.error) would reach the
+    # classifier with no message and be misread as a different error.
+    run(
+        [*PIPENV, "behave",
+         "-f", "behave_json_plus:JSONPlusFormatter", "-o", str(BEHAVE_JSON),
+         "--no-summary", *feature_files],
+        env={"PYTHONPATH": str(SCRIPTS_DIR)},
+    )
     try:
         data = json.loads(BEHAVE_JSON.read_text())
     except (FileNotFoundError, json.JSONDecodeError) as exc:
