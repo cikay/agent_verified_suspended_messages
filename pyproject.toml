@@ -21,7 +21,7 @@ select = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["app"]
+known-first-party = ["application", "config", "domain", "infrastructure", "main", "presentation"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
@@ -29,6 +29,6 @@ testpaths = ["tests"]
 addopts = "-ra"
 
 [tool.mutmut]
-source_paths = ["src/app/"]
+source_paths = ["src/"]
 pytest_add_cli_args_test_selection = ["tests/"]
 runner = "python -m pytest -x -q"

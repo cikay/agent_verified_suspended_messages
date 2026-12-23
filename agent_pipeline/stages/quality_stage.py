@@ -45,7 +45,7 @@ Use "needs_human" if any mutant needs a human decision.
 
 
 def _mutant_to_file(mutant_name: str) -> str:
-    # "app.db.session.x_get_session__mutmut_1" -> "src/app/db/session.py"
+    # "infrastructure.db.session.x_get_session__mutmut_1" -> "src/infrastructure/db/session.py"
     module = mutant_name.split(".x_")[0]
     return "src/" + module.replace(".", "/") + ".py"
 

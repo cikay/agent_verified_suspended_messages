@@ -7,14 +7,14 @@ HTTP API). A fresh client is created per scenario and stored on the context.
 import os
 import sys
 
-# Make the ``app`` package importable when behave runs from the repo root.
+# Make the modules in ``src`` importable when behave runs from the repo root.
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app.main import create_app  # noqa: E402
+from main import create_app  # noqa: E402
 
 
 def before_all(context):

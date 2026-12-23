@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 
-from app.config import get_settings
+from config import get_settings
 
 
 def create_app() -> FastAPI:
