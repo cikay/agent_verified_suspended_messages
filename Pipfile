@@ -22,7 +22,7 @@ ruff = "==0.17.8"
 python_version = "3.13"
 
 [scripts]
-dev = "uvicorn app.main:app --reload --app-dir src"
+dev = "uvicorn main:app --reload --app-dir src"
 lint = "ruff check ."
 format = "ruff format ."
 test = "pytest"
