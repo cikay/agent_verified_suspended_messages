@@ -14,12 +14,23 @@ Backend service scaffold. No business logic yet — only the project skeleton.
 ## Layout
 
 ```
-src/app/            application package
+src/                application code (import root)
   config.py         settings (env-driven)
   main.py           FastAPI app factory (health check only)
-  db/base.py        SQLAlchemy declarative Base
-  db/session.py     engine + session factory
-  models/           ORM models (empty)
+  domain/           business core, imports no other layer
+    entities/       User, Message (plain dataclasses)
+    repositories/   repository interfaces
+  application/      imports domain only
+    use_cases/      one class per action
+    ports/          interfaces for outside things, e.g. the clock
+  infrastructure/   implements the interfaces
+    db/base.py      SQLAlchemy declarative Base
+    db/session.py   engine + session factory
+    db/models/      ORM models (UserModel, MessageModel)
+    db/repositories/  SQLAlchemy repositories
+  presentation/     HTTP layer
+    routes/         FastAPI routers
+    schemas/        request / response bodies
 migrations/         Alembic environment
 tests/              pytest tests
 features/           behave feature files + steps
@@ -54,7 +65,7 @@ mutmut run                    # mutation testing
 
 ## Migrations
 
-Add models under `src/app/models/`, import them in `src/app/models/__init__.py`,
+Add models under `src/infrastructure/db/models/`, import them in its `__init__.py`,
 then:
 
 ```bash
