@@ -29,6 +29,6 @@ testpaths = ["tests"]
 addopts = "-ra"
 
 [tool.mutmut]
-paths_to_mutate = "src/app/"
-tests_dir = "tests/"
+source_paths = ["src/app/"]
+pytest_add_cli_args_test_selection = ["tests/"]
 runner = "python -m pytest -x -q"
