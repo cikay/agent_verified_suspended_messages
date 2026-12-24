@@ -1,5 +1,17 @@
 # Suspended Messages
 
+Status: work in progress. A pipeline that checks code written by agents. I write Gherkin scenarios
+and run the pipeline. It works in four steps:
+
+1. **Models:** an agent checks that the database has the tables and fields the scenarios need.
+2. **Tests:** an agent writes the tests. Each new test must fail first.
+3. **Code:** another agent writes the code until all tests pass.
+4. **Quality:** ruff, all tests and mutation testing run. If the tests are weak, an agent makes them
+   stronger.
+
+If a check fails and the agents cannot fix it, the pipeline stops and tells me why. It never pushes;
+I review the commits myself. See [Agent pipeline](#agent-pipeline) for the details.
+
 Backend service scaffold. No business logic yet — only the project skeleton.
 
 ## Stack
@@ -103,43 +115,69 @@ a pull request**.
 ```mermaid
 flowchart TD
     A["pipenv run pipeline features/x.feature"] --> B{"any uncommitted change<br/>outside x.feature?"}
-    B -- yes --> STOP
-    B -- no --> C["create the branch x_datetime_agent-pipeline,<br/>or stay on it if it is for the same feature"]
-    C --> D["run behave"]
-    D --> E{"is any scenario in x.feature<br/>missing a test?"}
-    E -- no --> V{"do behave + pytest<br/>pass already?"}
-    E -- yes --> M["MODELS AGENT checks the scenarios against<br/>the existing tables and fields, changes nothing"]
-    M --> X{"which state?"}
-    X -- "missing_models or missing_fields:<br/>print what each scenario needs" --> STOP
-    X -- buildable --> G["TEST AGENT writes / fixes<br/>step definitions + NotImplementedError stubs<br/>only ADD, never touch existing code"]
-    G --> W{"does each new test fail<br/>with NotImplementedError?"}
-    W -- "no, fixes left (max 3)" --> G
-    W -- "no, out of fixes" --> STOP["STOP and print the reason"]
-    W -- yes --> H{"did the test agent modify or<br/>remove existing src code?"}
-    H -- yes --> STOP
-    H -- no --> I["commit tests + stubs"]
+    B -- yes --> STOP0(["STOP"])
+    B -- no --> PG["start PostgreSQL (docker compose)"]
+    PG --> C["create the branch x_datetime_agent-pipeline,<br/>or stay on it if it is for the same feature"]
+    C --> E
 
+    subgraph S1["Stage 1: Models"]
+        E{"run behave: does any scenario<br/>in x.feature have a missing step?"}
+        E -- yes --> M["MODELS AGENT checks the scenarios against<br/>the existing tables and fields"]
+        M --> MC{"did it change a file<br/>or make a commit?"}
+        MC -- yes --> STOP1(["STOP"])
+        MC -- no --> X{"what did it decide?"}
+        X -- "missing_models or missing_fields:<br/>print what each scenario needs" --> STOP1
+        X -- "no clear decision" --> STOP1
+    end
+
+    subgraph S2["Stage 2: Tests"]
+        G["TEST AGENT writes / fixes<br/>step definitions + NotImplementedError stubs"]
+        G --> W{"run behave: does each new test<br/>fail with NotImplementedError?"}
+        W -- "no, fixes left (max 3)" --> G
+        W -- "no, out of fixes" --> STOP2(["STOP"])
+        W -- yes --> H{"did it change existing src code<br/>or a .feature file?"}
+        H -- yes --> STOP2
+        H -- no --> I["commit tests + stubs"]
+    end
+
+    subgraph S3["Stage 3: Code"]
+        V{"do behave + pytest<br/>pass already?"}
+        V -- no --> J["CODE AGENT gets the failing tests<br/>and writes the code"]
+        J --> K{"did a .feature file or a<br/>src function signature change?"}
+        K -- yes --> STOP3(["STOP"])
+        K -- no --> L{"do behave + pytest pass?"}
+        L -- "no, attempts left (max 3)" --> J
+        L -- "no, out of attempts" --> STOP3
+        L -- yes --> N["commit code"]
+    end
+
+    subgraph S4["Stage 4: Quality"]
+        O{"do ruff, behave<br/>and pytest pass?"}
+        O -- no --> STOP4(["STOP"])
+        O -- yes --> Y{"did the branch change<br/>any src file?"}
+        Y -- yes --> Z["run mutmut on all src files<br/>changed in the branch"]
+        Z --> P{"did any mutant survive?"}
+        P -- "yes, on the 3rd check" --> STOP4
+        P -- "yes, on check 1 or 2" --> Q["MUTANT AGENT reviews each survivor<br/>and strengthens weak tests"]
+        Q --> QF{"did a .feature file change?"}
+        QF -- yes --> STOP4
+        QF -- no --> R{"is any survivor's rule<br/>in no scenario?"}
+        R -- "yes: print a question for you,<br/>invent nothing" --> STOP4
+        R -- no --> T["commit the stronger tests"]
+        T -- "check again" --> O
+    end
+
+    E -- no --> V
+    X -- buildable --> G
     I --> V
     V -- "yes: nothing to write" --> O
-    V -- no --> J["CODE AGENT gets the failing tests<br/>and writes the code"]
-    J --> K{"a .feature or a test-facing<br/>signature changed?"}
-    K -- yes --> STOP
-    K -- no --> L{"full behave + pytest green?"}
-    L -- "no, retries left (max 3)" --> J
-    L -- "no, out of retries" --> STOP
-    L -- yes --> N["commit code"]
-
-    N --> O["quality gate: ruff + behave + pytest<br/>+ mutmut on all src files changed in the branch"]
-    O --> P{"did any mutant survive?"}
-    P -- no --> F["commit x.feature<br/>if it is not committed yet"]
-    F --> DONE["Finish: print a short message + desktop notification<br/>NO push, NO pull request"]
-    P -- yes --> Q["MUTANT AGENT reviews each survivor"]
-    Q --> R{"is the rule covered<br/>by a scenario?"}
-    R -- "yes: test too weak" --> S["strengthen the test"]
-    S --> O
-    R -- "no: rule in no scenario" --> T["print a question for you,<br/>invent nothing"]
-    T --> STOP
+    N --> O
+    Y -- no --> F["commit x.feature<br/>if it is not committed yet"]
+    P -- no --> F
+    F --> DONE(["Finish: print a short message + desktop notification<br/>NO push, NO pull request"])
 ```
+
+Every STOP prints the reason and sends a desktop notification.
 
 > behave decides what each scenario needs. A **missing step** goes to the MODELS AGENT, then
 > to the TEST AGENT. A
