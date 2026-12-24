@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from .config import BEHAVE_JSON, PIPENV, REPO, PipelineStop
-from .shell import log, run
+from .shell import OUTPUT_LIMIT, run
 
 
 class Status(StrEnum):
@@ -24,17 +24,20 @@ class ScenarioResult:
     status: Status
     reason: str = ""
 
+    @property
+    def file(self) -> str:
+        return self.location.rpartition(":")[0]
+
     def __str__(self) -> str:
         text = f"{self.name} ({self.location})"
         return f"{text} - {self.reason}" if self.reason else text
 
 
 def run_scenario_tests() -> list[ScenarioResult]:
-    """Run behave on every scenario, log each result and return them."""
-    log("Running behave on all scenarios.")
+    """Run behave on every scenario and return the results."""
     BEHAVE_JSON.unlink(missing_ok=True)  # never read the result of an older run
     # Our own formatter: see behave_json_plus.py for what the stock one leaves out.
-    run(
+    _, output = run(
         [*PIPENV, "behave",
          "-f", "agent_pipeline.behave_json_plus:JSONPlusFormatter", "-o", str(BEHAVE_JSON),
          "--no-summary"],
@@ -43,12 +46,14 @@ def run_scenario_tests() -> list[ScenarioResult]:
     try:
         data = json.loads(BEHAVE_JSON.read_text())
     except (FileNotFoundError, json.JSONDecodeError) as exc:
-        raise PipelineStop("could not read the behave result", str(exc)) from exc
+        raise PipelineStop(
+            "could not read the behave result", f"{exc}\n\n{output[-OUTPUT_LIMIT:]}"
+        ) from exc
     results = classify_scenarios(data)
     if not results:
-        raise PipelineStop("behave ran no scenario; cannot check the tests")
-    for result in results:
-        log(f"  [{result.status}] {result}")
+        raise PipelineStop(
+            "behave ran no scenario; cannot check the tests", output[-OUTPUT_LIMIT:]
+        )
     return results
 
 
@@ -98,14 +103,21 @@ def _classify_one(element: dict) -> ScenarioResult:
     return ScenarioResult(name.strip(), element.get("location", ""), status, reason)
 
 
-def run_tests() -> list[str]:
-    """Run every behave scenario and pytest. Return what failed; empty = all passed."""
+def find_missing_tests(feature: str) -> list[ScenarioResult]:
+    """The scenarios of `feature` that have at least one step with no definition."""
+    return [r for r in run_scenario_tests() if r.file == feature and r.status == Status.MISSING]
+
+
+def run_tests(feature: str) -> list[str]:
+    """Run every behave scenario and pytest. Return what failed; empty = all passed.
+    Scenarios of other feature files that are not built yet are not a failure: this run
+    only builds `feature`. If they were built before, they must still pass."""
+    not_built = (Status.MISSING, Status.NOT_CODED)
     failures = [
-        f"[{r.status}] {r}" for r in run_scenario_tests() if r.status != Status.PASSED
+        f"[{r.status}] {r}" for r in run_scenario_tests()
+        if r.status != Status.PASSED and (r.file == feature or r.status not in not_built)
     ]
-    log("Running pytest.")
     code, output = run([*PIPENV, "pytest", "-q"])
     if code != 0:
-        failures.append("pytest failed. The end of its output:\n" + output[-3000:])
-    log("All tests pass." if not failures else f"{len(failures)} check(s) do not pass yet.")
+        failures.append("pytest failed. The end of its output:\n" + output[-OUTPUT_LIMIT:])
     return failures

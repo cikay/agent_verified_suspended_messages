@@ -1,4 +1,4 @@
-"""Stage 2: fill the function bodies until behave and pytest pass."""
+"""Stage 3: fill the function bodies until behave and pytest pass."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from ..agents import AUTONOMY, RULES, claude
 from ..checks import run_tests
 from ..config import MAX_ATTEMPTS, PipelineStop
 from ..guards import changed_signatures_since, commit, guard_scenarios_unchanged
-from ..shell import bullets, head, log
+from ..shell import bullets, head, step
 from .base import Stage
 
 PROMPT_CODE_FEATURE = """\
@@ -28,40 +28,43 @@ against the real PostgreSQL. Create new modules under src/ as needed.
 
 Hard limits:
 - Do NOT change anything under features/ (neither .feature scenarios nor step files).
+- Build only the tests listed above. Scenarios of other .feature files that have a missing
+  step or reach a stub are not your job; they may stay red.
 - Do NOT change any function signature the tests call. You may add new helpers.
 - Keep money/pool as Decimal/NUMERIC, use the controllable clock, and make
   "take from pool + lower quota" a single atomic DB operation.
 
-Run behave and pytest yourself until both are green before you stop.
+Run behave and pytest yourself until every test listed above passes
+and no other test is newly broken before you stop.
 """
 
 COMMIT_MESSAGE = "feat: implement function bodies to pass the scenarios"
 
 
 class CodeStage(Stage):
-    title = "feature code"
+    title = "Code"
 
-    def execute(self) -> str:
+    def execute(self) -> None:
         """Let the code agent work until behave + pytest pass, then commit the code."""
-        failures = run_tests()
+        step("Running all tests to find missing code")
+        failures = run_tests(self.feature)
         if not failures:
-            log("The code is already complete. The code agent is not needed.")
-            # Saves finished code an earlier, stopped run left behind.
-            commit(COMMIT_MESSAGE, self.baseline, ["src", "tests"])
-            return "Code: all tests passed already, nothing to write."
+            step("All tests pass already. Moving to the next stage")
+            return
 
         tests_commit = head()  # the tests stage has just committed
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            log(f"Code attempt {attempt}/{MAX_ATTEMPTS}.")
+            step(f"{len(failures)} check(s) do not pass. Calling the code agent "
+                 f"(attempt {attempt}/{MAX_ATTEMPTS})")
             self.code_feature(failures)
-            guard_scenarios_unchanged(self.baseline, "code agent")
+            guard_scenarios_unchanged(self.scenarios, "code agent")
             self.guard_signatures_unchanged(tests_commit)
-            log("The code agent finished. Scenarios and signatures are unchanged.")
-            failures = run_tests()
+            step("Code is written. Running all tests")
+            failures = run_tests(self.feature)
             if not failures:
-                log("Committing the code.")
-                sha = commit(COMMIT_MESSAGE, self.baseline, ["src", "tests"])
-                return f"Code: behave and pytest pass (commit {sha[:8]})."
+                commit(COMMIT_MESSAGE, self.scenarios, ["src", "tests"])
+                step("All tests pass. Moving to the next stage")
+                return
 
         raise PipelineStop(
             "tests still failing after the code agent",
@@ -71,7 +74,6 @@ class CodeStage(Stage):
     def code_feature(self, failures: list[str]) -> None:
         """CODE agent: write the code that makes the failing tests pass."""
         listing = bullets(failures)
-        log(f"Passing these to the code agent to write the code:\n{listing}")
         claude(PROMPT_CODE_FEATURE.format(autonomy=AUTONOMY, rules=RULES, failures=listing))
 
     def guard_signatures_unchanged(self, tests_commit: str) -> None:

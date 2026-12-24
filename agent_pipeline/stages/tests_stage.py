@@ -1,12 +1,12 @@
-"""Stage 1: scenario tests that fail with NotImplementedError."""
+"""Stage 2: scenario tests that fail with NotImplementedError."""
 
 from __future__ import annotations
 
 from ..agents import AUTONOMY, RULES, claude
-from ..checks import ScenarioResult, Status, run_scenario_tests
+from ..checks import ScenarioResult, Status, find_missing_tests, run_scenario_tests
 from ..config import MAX_ATTEMPTS, PipelineStop
 from ..guards import commit, existing_code_changed_since
-from ..shell import bullets, log
+from ..shell import bullets, step
 from .base import Stage
 
 PROMPT_WRITE_TESTS = """\
@@ -75,29 +75,30 @@ with NotImplementedError.
 
 
 class TestsStage(Stage):
-    title = "scenario tests"
+    title = "Tests"
 
-    def execute(self) -> str:
+    def execute(self) -> None:
         """Let the test agent write the missing tests and fix them until each one fails
         with NotImplementedError, then commit. Other scenarios are not its job: they pass
         already, or their code is what must change."""
-        missing = [r for r in run_scenario_tests() if r.status == Status.MISSING]
+        step("Running scenarios to find missing tests")
+        missing = find_missing_tests(self.feature)
         if not missing:
-            log("No scenario is missing a test. The test agent is not needed.")
-            # Saves step files an earlier, stopped run left behind.
-            commit("test: add step definitions", self.baseline, ["features"])
-            return "Tests: no scenario was missing a test."
+            step("No scenario is missing a test. Moving to the next stage")
+            return
 
+        step(f"{len(missing)} scenario(s) have no tests. Calling the test agent to write them")
         self.write_tests(missing)
-        log("The test agent finished writing. Running the tests again to check them.")
+        step("Tests are written. Running scenarios again to check them")
         wrong = self.find_wrong_tests(missing)
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
             if not wrong:
                 break
-            log(f"Some new tests are not correct yet. Fix attempt {attempt}/{MAX_ATTEMPTS}.")
+            step(f"{len(wrong)} new test(s) are not correct yet. Calling the test agent to fix "
+                 f"them (attempt {attempt}/{MAX_ATTEMPTS})")
             self.fix_wrong_tests(wrong)
-            log("The test agent finished fixing. Running the tests again to check them.")
+            step("Tests are fixed. Running scenarios again to check them")
             wrong = self.find_wrong_tests(missing)
 
         if wrong:
@@ -108,12 +109,11 @@ class TestsStage(Stage):
             )
 
         self.guard_existing_code_unchanged()
-        log("All new tests are ready: they fail with NotImplementedError. Committing them.")
-        sha = commit(
+        commit(
             "test: add step definitions and NotImplementedError stubs",
-            self.baseline, ["features", "src", "tests"],
+            self.scenarios, ["features", "src", "tests"],
         )
-        return f"Tests: {len(missing)} new scenario test(s) written (commit {sha[:8]})."
+        step("All new tests fail as expected. Moving to the next stage")
 
     def find_wrong_tests(self, new: list[ScenarioResult]) -> list[ScenarioResult]:
         """Run behave and return the new tests that do not fail with NotImplementedError.
@@ -129,14 +129,11 @@ class TestsStage(Stage):
     def write_tests(self, missing: list[ScenarioResult]) -> None:
         """TEST agent: write step definitions and stubs for the missing scenarios."""
         listing = bullets([str(r) for r in missing])
-        log(f"{len(missing)} scenario(s) have no complete test. Passing them to the test "
-            f"agent to write:\n{listing}")
         claude(PROMPT_WRITE_TESTS.format(autonomy=AUTONOMY, rules=RULES, missing=listing))
 
     def fix_wrong_tests(self, wrong: list[ScenarioResult]) -> None:
         """TEST agent again: fix the tests that did not reach a stub."""
         listing = bullets([str(r) for r in wrong])
-        log(f"Passing {len(wrong)} test(s) to the test agent to fix:\n{listing}")
         claude(PROMPT_FIX_TESTS.format(autonomy=AUTONOMY, wrong=listing))
 
     def guard_existing_code_unchanged(self) -> None:
