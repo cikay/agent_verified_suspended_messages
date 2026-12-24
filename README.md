@@ -1,5 +1,17 @@
 # Suspended Messages
 
+Status: work in progress. A pipeline that checks code written by agents. I write Gherkin scenarios
+and run the pipeline. It works in four steps:
+
+1. **Models:** an agent checks that the database has the tables and fields the scenarios need.
+2. **Tests:** an agent writes the tests. Each new test must fail first.
+3. **Code:** another agent writes the code until all tests pass.
+4. **Quality:** ruff, all tests and mutation testing run. If the tests are weak, an agent makes them
+   stronger.
+
+If a check fails and the agents cannot fix it, the pipeline stops and tells me why. It never pushes;
+I review the commits myself. See [Agent pipeline](#agent-pipeline) for the details.
+
 Backend service scaffold. No business logic yet — only the project skeleton.
 
 ## Stack
