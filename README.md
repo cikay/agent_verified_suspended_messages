@@ -1,4 +1,4 @@
-# Suspended Messages
+# Agent-verified code pipeline
 
 Status: work in progress. A pipeline that checks code written by agents. I write Gherkin scenarios
 and run the pipeline. It works in four steps:
@@ -9,10 +9,12 @@ and run the pipeline. It works in four steps:
 4. **Quality:** ruff, all tests and mutation testing run. If the tests are weak, an agent makes them
    stronger.
 
-If a check fails and the agents cannot fix it, the pipeline stops and tells me why. It never pushes;
-I review the commits myself. See [Agent pipeline](#agent-pipeline) for the details.
+If a check fails and the agents cannot fix it, the pipeline stops and tells me why. If a rule is
+missing from the scenarios, it asks me instead of inventing one. It never pushes; I review the commits myself. See
+[Agent pipeline](#agent-pipeline) for the details.
 
-Backend service scaffold. No business logic yet — only the project skeleton.
+The pipeline is the main part of this repo, in `agent_pipeline/`. The app is a small example to
+test it on. Its feature is not built yet.
 
 ## Stack
 
