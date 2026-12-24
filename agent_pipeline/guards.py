@@ -1,38 +1,51 @@
-"""Hard rules the agents cannot bypass, and the only function that commits."""
+"""Hard rules the agents cannot bypass, and the only functions that commit."""
 
 from __future__ import annotations
 
 import ast
+import hashlib
 
 from .config import REPO, PipelineStop
-from .shell import bullets, file_at, git, head, log, run
+from .shell import bullets, file_at, git, run
 
 # --------------------------------------------------------------------------- #
 # Feature-file safety (the scenarios are the user's; agents never change them)
 # --------------------------------------------------------------------------- #
 
-def changed_feature_files(baseline: str) -> list[str]:
-    """*.feature files that differ from `baseline` in the working tree, plus any new
-    untracked ones. Step files under features/steps/ are allowed to change."""
-    changed = set()
-    for line in git(["diff", "--name-only", baseline, "--", "features"]).splitlines():
-        if line.endswith(".feature"):
-            changed.add(line)
-    for line in git(["ls-files", "--others", "--exclude-standard", "features"]).splitlines():
-        if line.endswith(".feature"):
-            changed.add(line)
-    return sorted(changed)
+def snapshot_scenarios() -> dict[str, str]:
+    """The content hash of every *.feature file, committed or not."""
+    return {path: digest for path, digest in snapshot_files().items() if path.endswith(".feature")}
 
 
-def guard_scenarios_unchanged(baseline: str, who: str) -> None:
-    """Stop the pipeline if any scenario file changed since `baseline`."""
-    changed = changed_feature_files(baseline)
+def guard_scenarios_unchanged(scenarios: dict[str, str], who: str) -> None:
+    """Stop the pipeline if any scenario file changed since the `scenarios` snapshot."""
+    changed = changed_paths(scenarios, snapshot_scenarios())
     if changed:
         raise PipelineStop(
             "a .feature scenario changed",
             f"The {who} changed scenario files, so nothing was committed:\n\n"
             + bullets(changed),
         )
+
+
+# --------------------------------------------------------------------------- #
+# Read-only safety (the models agent must not change any file)
+# --------------------------------------------------------------------------- #
+
+def snapshot_files() -> dict[str, str]:
+    """Map every file git does not ignore -> a hash of its content. Unlike a git diff,
+    this also works when you have uncommitted changes of your own."""
+    listed = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    return {
+        path: hashlib.sha256((REPO / path).read_bytes()).hexdigest()
+        for path in listed.split("\0")
+        if path and (REPO / path).is_file()
+    }
+
+
+def changed_paths(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """Files added, changed or deleted between two snapshots."""
+    return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
 
 
 # --------------------------------------------------------------------------- #
@@ -143,25 +156,30 @@ def existing_code_changed_since(baseline: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# The single commit gate
+# The only two functions that commit
 # --------------------------------------------------------------------------- #
 
-def commit(message: str, baseline_scenarios: str, paths: list[str]) -> str:
-    """Stage `paths` and commit, but only after proving no scenario file changed and
-    none is staged. Returns the new commit hash. --no-verify + the inherited
-    PIPELINE_RUNNING flag stop the post-commit hook from re-triggering."""
-    guard_scenarios_unchanged(baseline_scenarios, "pipeline")
-    run(["git", "add", *paths])
+def commit(message: str, scenarios: dict[str, str], paths: list[str]) -> None:
+    """Commit what changed in `paths`, but only after proving no scenario file changed.
+    Your .feature files are left out: commit_feature() commits yours at the end."""
+    guard_scenarios_unchanged(scenarios, "pipeline")
+    _commit_only(message, [*paths, ":(exclude)*.feature"])
 
-    staged = git(["diff", "--cached", "--name-only"]).splitlines()
-    staged_features = [n for n in staged if n.endswith(".feature")]
-    if staged_features:
-        run(["git", "reset", "HEAD", "--", *staged_features])
-        raise PipelineStop("a .feature file was staged", bullets(staged_features))
 
-    if not git(["diff", "--cached", "--name-only"]).strip():
-        log("Nothing to commit.")
-        return head()
-    run(["git", "commit", "--no-verify", "-m", message], check=True)
-    log(f"Committed {head()[:8]}: {message}")
-    return head()
+def commit_feature(feature: str, scenarios: dict[str, str]) -> bool:
+    """Commit the feature file of this run. False if it was committed already."""
+    guard_scenarios_unchanged(scenarios, "pipeline")
+    verb = "add" if file_at("HEAD", feature) is None else "update"
+    return _commit_only(f"feat: {verb} scenarios in {feature}", [feature])
+
+
+def _commit_only(message: str, pathspecs: list[str]) -> bool:
+    """Commit the changes in `pathspecs`. Other files you staged stay staged and are not
+    in the commit. Return False if there was nothing to commit."""
+    run(["git", "add", "--", *pathspecs], check=True)
+    staged = git(["diff", "--cached", "--name-only", "--no-renames", "-z", "--", *pathspecs])
+    files = [path for path in staged.split("\0") if path]
+    if not files:
+        return False
+    run(["git", "commit", "--no-verify", "-m", message, "--only", "--", *files], check=True)
+    return True

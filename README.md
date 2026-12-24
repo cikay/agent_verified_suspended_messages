@@ -75,25 +75,43 @@ pipenv run migrate
 
 ## Agent pipeline
 
-A git **post-commit hook** runs `agent_pipeline/pipeline.py` in your terminal whenever a
-commit adds a `features/*.feature` file or adds lines to one. Deleting a file or a
-scenario does not start it. It drives two headless Claude Code agents
-(a *test* agent and a *code* agent) and gates them with real checks against a real
-PostgreSQL. `git commit` returns when the pipeline ends. You see the live log in the
-terminal, and a copy is saved in `.pipeline/run.log`. The result is
-printed at the end. Each agent stage retries at most **3** times. The pipeline
-**never pushes and never opens a pull request**.
+You start the pipeline by hand, for one feature file:
+
+```bash
+pipenv run pipeline features/suspended_messages.feature
+```
+
+The feature file can be committed or not. The pipeline builds the scenarios in it that are not
+built yet. If all stages pass, it also commits the feature file, as the last commit.
+
+Only this feature file may have uncommitted changes. If any other file has, the pipeline does not
+start and lists those files.
+
+It works on a new branch, `{file_name}_{datetime}_agent-pipeline`, for example
+`suspended_messages_20261223_153000_agent-pipeline`. It starts from the commit you are on. If your
+current branch is already such a branch for the same feature file, the pipeline stays on it. For
+another feature file it creates a new branch. So after a stopped
+run, stay on the branch and run the command again. An agent may have left unfinished files there:
+commit or discard them first.
+
+It drives headless Claude Code agents (a *models* agent, a *test* agent and a *code* agent) and
+gates them with real checks against a real PostgreSQL. The terminal shows one short line per step.
+If the pipeline stops, it prints the reason and the output of the failed check. No log file is
+written. Each agent stage retries at most **3** times. The pipeline **never pushes and never opens
+a pull request**.
 
 ```mermaid
 flowchart TD
-    A["git commit adds to a features/*.feature file"] --> B{"post-commit hook:<br/>did a .feature file<br/>get new lines?"}
-    B -- no --> Z["do nothing"]
-    B -- yes --> C["run agent_pipeline/pipeline.py in the terminal<br/>copy of the log in .pipeline/run.log"]
-
-    C --> D["run behave on all scenarios"]
-    D --> E{"is any scenario<br/>missing a test?"}
+    A["pipenv run pipeline features/x.feature"] --> B{"any uncommitted change<br/>outside x.feature?"}
+    B -- yes --> STOP
+    B -- no --> C["create the branch x_datetime_agent-pipeline,<br/>or stay on it if it is for the same feature"]
+    C --> D["run behave"]
+    D --> E{"is any scenario in x.feature<br/>missing a test?"}
     E -- no --> V{"do behave + pytest<br/>pass already?"}
-    E -- yes --> G["TEST AGENT writes / fixes<br/>step definitions + NotImplementedError stubs<br/>only ADD, never touch existing code"]
+    E -- yes --> M["MODELS AGENT checks the scenarios against<br/>the existing tables and fields, changes nothing"]
+    M --> X{"which state?"}
+    X -- "missing_models or missing_fields:<br/>print what each scenario needs" --> STOP
+    X -- buildable --> G["TEST AGENT writes / fixes<br/>step definitions + NotImplementedError stubs<br/>only ADD, never touch existing code"]
     G --> W{"does each new test fail<br/>with NotImplementedError?"}
     W -- "no, fixes left (max 3)" --> G
     W -- "no, out of fixes" --> STOP["STOP and print the reason"]
@@ -111,26 +129,25 @@ flowchart TD
     L -- "no, out of retries" --> STOP
     L -- yes --> N["commit code"]
 
-    N --> O["quality gate: ruff + behave + pytest<br/>+ mutmut on the changed src files"]
+    N --> O["quality gate: ruff + behave + pytest<br/>+ mutmut on all src files changed in the branch"]
     O --> P{"did any mutant survive?"}
-    P -- no --> DONE["Finish: print the summary + desktop notification<br/>NO push, NO pull request"]
+    P -- no --> F["commit x.feature<br/>if it is not committed yet"]
+    F --> DONE["Finish: print a short message + desktop notification<br/>NO push, NO pull request"]
     P -- yes --> Q["MUTANT AGENT reviews each survivor"]
     Q --> R{"is the rule covered<br/>by a scenario?"}
     R -- "yes: test too weak" --> S["strengthen the test"]
     S --> O
     R -- "no: rule in no scenario" --> T["print a question for you,<br/>invent nothing"]
-    T --> DONE
+    T --> STOP
 ```
 
-> behave decides what each scenario needs. A **missing step** goes to the TEST AGENT. A
+> behave decides what each scenario needs. A **missing step** goes to the MODELS AGENT, then
+> to the TEST AGENT. A
 > scenario that reaches `NotImplementedError`, or fails with any other error, goes to the
 > CODE AGENT. A scenario that passes needs nothing, so a re-run skips finished work.
 
-### Setup
+If the pipeline stops in the models stage, add the missing models or fields and a migration, commit
+them, and run the same command again. If it stops in any stage, your feature file stays as it is.
 
-```bash
-scripts/install_hooks.sh        # point git at .githooks (one time)
-```
-
-Then commit a new scenario in a `.feature` file and watch the log in your terminal. Your commit
-is saved before the pipeline starts, so Ctrl+C stops only the pipeline.
+Scenarios in other feature files that are not built yet are ignored. The ones that are built must
+still pass.

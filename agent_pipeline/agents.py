@@ -8,7 +8,7 @@ import json
 import subprocess
 
 from .config import REPO, PipelineStop
-from .shell import log
+from .shell import OUTPUT_LIMIT, step, still_working
 
 RULES = """\
 Project rules you MUST follow (from CLAUDE.md):
@@ -30,49 +30,30 @@ disk. Run the checks yourself and confirm they say what is required before you s
 """
 
 
-def _describe_tool(block: dict) -> str:
-    """The tool name and what it works on, e.g. "Edit features/steps/steps.py"."""
-    args = block.get("input") or {}
-    target = args.get("file_path") or args.get("command") or args.get("pattern") or ""
-    target = str(target).replace(f"{REPO}/", "").split("\n")[0]
-    return f"{block.get('name')} {target}".strip()[:200]
-
-
 def claude(prompt: str) -> str:
-    """Run a fresh headless Claude Code agent, streaming its progress to the log so a
-    long run is visible instead of silent. Return its final result text."""
-    cmd = ["claude", "-p", prompt, "--output-format", "stream-json",
-           "--verbose", "--dangerously-skip-permissions"]
-    log(f"$ claude -p [{len(prompt)} chars] (streaming)")
-    proc = subprocess.Popen(
-        cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
-    )
-    session_id, result_text, is_error = None, "", False
-    assert proc.stdout is not None
-    for raw in proc.stdout:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            event = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        kind = event.get("type")
-        if kind == "assistant":
-            for block in event.get("message", {}).get("content", []):
-                if block.get("type") == "text" and block.get("text", "").strip():
-                    print(f"    . {block['text'].strip()[:200]}", flush=True)
-                elif block.get("type") == "tool_use":
-                    print(f"    . tool: {_describe_tool(block)}", flush=True)
-        elif kind == "result":
-            session_id = event.get("session_id")
-            is_error = bool(event.get("is_error"))
-            result_text = event.get("result") or ""
-    proc.wait()
-    if session_id is None and proc.returncode != 0:
-        raise PipelineStop(f"The Claude agent exited with code {proc.returncode}.")
-    if is_error:
-        log(f"Claude reported an error: {result_text[:500]}")
-    else:
-        log(f"Claude done (session {session_id}).")
-    return result_text
+    """Run a fresh headless Claude Code agent. Return its final result text."""
+    return _run_agent(prompt).get("result") or ""
+
+
+def claude_decision(prompt: str, schema: dict) -> dict:
+    """Run a fresh agent that answers with JSON matching `schema`. Return the answer,
+    or {} if it gave none."""
+    return _run_agent(prompt, "--json-schema", json.dumps(schema)).get("structured_output") or {}
+
+
+def _run_agent(prompt: str, *options: str) -> dict:
+    """Run the agent and return the JSON that the Claude CLI prints."""
+    cmd = ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions",
+           *options]
+    with still_working():
+        proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+    try:
+        result = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise PipelineStop(
+            f"The Claude agent gave no result (exit code {proc.returncode}).",
+            (proc.stdout + proc.stderr)[-OUTPUT_LIMIT:],
+        ) from exc
+    if result.get("is_error"):
+        step(f"The agent reported an error: {(result.get('result') or '')[:500]}")
+    return result
